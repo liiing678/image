@@ -328,7 +328,23 @@ impl<'a, R: 'a + BufRead + Seek> ImageReaderOptions<R> {
     pub fn into_dimensions(self) -> ImageResult<(u32, u32)> {
         let mut decoder = self.into_decoder()?;
         let layout = decoder.prepare_image()?;
-        Ok(layout.layout.dimensions())
+        let (w, h) = layout.layout.dimensions();
+
+        if let Ok(Some(exif)) = decoder.exif_metadata() {
+            if let Some(orientation) = Orientation::from_exif_chunk(&exif) {
+                match orientation {
+                    Orientation::Rotate90
+                    | Orientation::Rotate270
+                    | Orientation::Rotate90FlipH
+                    | Orientation::Rotate270FlipH => {
+                        return Ok((h, w));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        Ok((w, h))
     }
 
     /// Read the image (replaces `load`).
@@ -483,7 +499,13 @@ impl Default for ImageReaderSettings {
 impl<'stream> ImageReader<'stream> {
     /// Query the layout that the image will have.
     pub fn peek_layout(&mut self) -> ImageResult<DecoderPreparedImage> {
-        self.inner.prepare_image()
+        let layout = self.inner.prepare_image()?;
+        self.fill_header_metadata_if_any();
+        Ok(adjust_layout_for_orientation(
+            &self.settings,
+            &self.metadata_buffers,
+            layout,
+        ))
     }
 
     /// Decode the next image into a `DynamicImage`.
@@ -545,8 +567,14 @@ impl<'stream> ImageReader<'stream> {
         let layout = self.inner.prepare_image()?;
         self.fill_header_metadata_if_any();
 
+        let effective = adjust_layout_for_orientation(
+            &self.settings,
+            &self.metadata_buffers,
+            DecoderPreparedImage::new(layout.layout.width, layout.layout.height, layout.layout.color),
+        );
+
         // This is technically redundant but it's also cheap.
-        self.limits.check_layout_dimensions(&layout)?;
+        self.limits.check_layout_dimensions(&effective)?;
         // Check that we do not allocate a bigger buffer than we are allowed to
         // FIXME: should this rather go in `DynamicImage::from_decoder` somehow?
         self.limits.reserve(layout.total_bytes())?;
@@ -592,17 +620,44 @@ impl<'stream> ImageReader<'stream> {
         let layout = self.inner.prepare_image()?;
         self.fill_header_metadata_if_any();
 
+        let effective = adjust_layout_for_orientation(
+            &self.settings,
+            &self.metadata_buffers,
+            DecoderPreparedImage::new(layout.layout.width, layout.layout.height, layout.layout.color),
+        );
+
         let actual = buffer.len();
 
-        if usize::try_from(layout.total_bytes()).ok() != Some(actual) {
+        if usize::try_from(effective.total_bytes()).ok() != Some(actual) {
             return Err(ImageError::Parameter(ParameterError::from_kind(
                 ParameterErrorKind::BufferSizeMismatch,
             )));
         }
 
-        self.limits.check_layout_dimensions(&layout)?;
+        self.limits.check_layout_dimensions(&effective)?;
 
         self.last_attributes = self.inner.read_image(buffer)?;
+
+        if self.settings.apply_orientation {
+            let exif = match &self.metadata_buffers.exif {
+                MetadataBlock::Ok(data) => Some(data.clone()),
+                _ => None,
+            };
+            if let Some(orientation) =
+                exif.and_then(|chunk| Orientation::from_exif_chunk(&chunk))
+            {
+                if !matches!(orientation, Orientation::NoTransforms) {
+                    self.last_attributes.orientation = Some(orientation);
+                    apply_orientation_to_buffer(
+                        buffer,
+                        layout.layout.width,
+                        layout.layout.height,
+                        layout.layout.color.bytes_per_pixel(),
+                        orientation,
+                    );
+                }
+            }
+        }
 
         Ok(DecodedImageMetadata {
             inner: self.inner.as_mut(),
@@ -976,6 +1031,129 @@ impl<'lt> DecodedImageMetadata<'lt> {
     /// Get auxiliary attributes of the previous image.
     pub fn attributes(&self) -> &DecodedImageAttributes {
         self.attributes
+    }
+}
+
+fn adjust_layout_for_orientation(
+    settings: &ImageReaderSettings,
+    metadata_buffers: &MetadataBuffers,
+    layout: DecoderPreparedImage,
+) -> DecoderPreparedImage {
+    if !settings.apply_orientation {
+        return layout;
+    }
+    let exif = match &metadata_buffers.exif {
+        MetadataBlock::Ok(data) => Some(data.clone()),
+        _ => None,
+    };
+    let orientation = exif.and_then(|chunk| Orientation::from_exif_chunk(&chunk));
+    let (w, h) = match orientation {
+        Some(
+            Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH,
+        ) => (layout.layout.height, layout.layout.width),
+        _ => (layout.layout.width, layout.layout.height),
+    };
+    DecoderPreparedImage::new(w, h, layout.layout.color)
+}
+
+fn apply_orientation_to_buffer(
+    buffer: &mut [u8],
+    width: u32,
+    height: u32,
+    bytes_per_pixel: u8,
+    orientation: Orientation,
+) {
+    let w = width as usize;
+    let h = height as usize;
+    let bpp = bytes_per_pixel as usize;
+    match orientation {
+        Orientation::NoTransforms => {}
+        Orientation::FlipHorizontal => {
+            for y in 0..h {
+                let row_start = y * w * bpp;
+                for x in 0..w / 2 {
+                    let left = row_start + x * bpp;
+                    let right = row_start + (w - 1 - x) * bpp;
+                    for i in 0..bpp {
+                        buffer.swap(left + i, right + i);
+                    }
+                }
+            }
+        }
+        Orientation::FlipVertical => {
+            for y in 0..h / 2 {
+                let top_row = y * w * bpp;
+                let bottom_row = (h - 1 - y) * w * bpp;
+                for x in 0..(w * bpp) {
+                    buffer.swap(top_row + x, bottom_row + x);
+                }
+            }
+        }
+        Orientation::Rotate180 => {
+            let total_pixels = w * h;
+            for i in 0..total_pixels / 2 {
+                let front = i * bpp;
+                let back = (total_pixels - 1 - i) * bpp;
+                for j in 0..bpp {
+                    buffer.swap(front + j, back + j);
+                }
+            }
+        }
+        Orientation::Rotate90 => {
+            let temp = buffer.to_vec();
+            let new_w = h;
+            for y in 0..h {
+                for x in 0..w {
+                    let src = (y * w + x) * bpp;
+                    let dst_x = h - 1 - y;
+                    let dst_y = x;
+                    let dst = (dst_y * new_w + dst_x) * bpp;
+                    buffer[dst..dst + bpp].copy_from_slice(&temp[src..src + bpp]);
+                }
+            }
+        }
+        Orientation::Rotate270 => {
+            let temp = buffer.to_vec();
+            let new_w = h;
+            for y in 0..h {
+                for x in 0..w {
+                    let src = (y * w + x) * bpp;
+                    let dst_x = y;
+                    let dst_y = w - 1 - x;
+                    let dst = (dst_y * new_w + dst_x) * bpp;
+                    buffer[dst..dst + bpp].copy_from_slice(&temp[src..src + bpp]);
+                }
+            }
+        }
+        Orientation::Rotate90FlipH => {
+            let temp = buffer.to_vec();
+            let new_w = h;
+            for y in 0..h {
+                for x in 0..w {
+                    let src = (y * w + x) * bpp;
+                    let dst_x = y;
+                    let dst_y = x;
+                    let dst = (dst_y * new_w + dst_x) * bpp;
+                    buffer[dst..dst + bpp].copy_from_slice(&temp[src..src + bpp]);
+                }
+            }
+        }
+        Orientation::Rotate270FlipH => {
+            let temp = buffer.to_vec();
+            let new_w = h;
+            for y in 0..h {
+                for x in 0..w {
+                    let src = (y * w + x) * bpp;
+                    let dst_x = h - 1 - y;
+                    let dst_y = w - 1 - x;
+                    let dst = (dst_y * new_w + dst_x) * bpp;
+                    buffer[dst..dst + bpp].copy_from_slice(&temp[src..src + bpp]);
+                }
+            }
+        }
     }
 }
 
