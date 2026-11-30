@@ -3,6 +3,7 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use crate::error::ImageResult;
+use crate::io::limits::LimitGuard;
 use crate::RgbaImage;
 
 /// An implementation dependent iterator, reading the frames as requested
@@ -36,7 +37,6 @@ impl Iterator for Frames<'_> {
 }
 
 /// A single animation frame
-#[derive(Clone)]
 pub struct Frame {
     /// Delay between the frames in milliseconds
     delay: Delay,
@@ -45,6 +45,20 @@ pub struct Frame {
     /// y offset
     top: u32,
     buffer: RgbaImage,
+    /// When set, frees the reserved allocation from the shared budget on drop.
+    _limit_guard: Option<LimitGuard>,
+}
+
+impl Clone for Frame {
+    fn clone(&self) -> Self {
+        Frame {
+            delay: self.delay,
+            left: self.left,
+            top: self.top,
+            buffer: self.buffer.clone(),
+            _limit_guard: None,
+        }
+    }
 }
 
 /// The delay of a frame relative to the previous one.
@@ -75,6 +89,7 @@ impl Frame {
             left: 0,
             top: 0,
             buffer,
+            _limit_guard: None,
         }
     }
 
@@ -86,6 +101,24 @@ impl Frame {
             left,
             top,
             buffer,
+            _limit_guard: None,
+        }
+    }
+
+    /// Constructs a new frame with a limit guard that frees the reservation on drop.
+    pub(crate) fn from_parts_guarded(
+        buffer: RgbaImage,
+        left: u32,
+        top: u32,
+        delay: Delay,
+        guard: LimitGuard,
+    ) -> Frame {
+        Frame {
+            delay,
+            left,
+            top,
+            buffer,
+            _limit_guard: Some(guard),
         }
     }
 

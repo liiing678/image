@@ -2,12 +2,15 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Seek};
 use std::path::Path;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use crate::error::{
-    ImageFormatHint, ImageResult, ParameterError, ParameterErrorKind, UnsupportedError,
+    ImageFormatHint, ImageResult, LimitError, LimitErrorKind, ParameterError, ParameterErrorKind, UnsupportedError,
     UnsupportedErrorKind,
 };
 use crate::io::limits::Limits;
+use crate::io::limits::LimitGuard;
 use crate::io::{DecodedAnimationAttributes, DecodedImageAttributes, DecoderPreparedImage};
 use crate::io::{DecodedMetadataHint, SequenceControl};
 use crate::metadata::Orientation;
@@ -397,7 +400,7 @@ pub struct ImageReader<'lt> {
     /// Those apply to each individual `read_image` call, i.e. can be modified during reading.
     settings: ImageReaderSettings,
     /// Remaining limits for allocations by the reader.
-    limits: Limits,
+    limits: Rc<RefCell<Limits>>,
     /// A buffered cache of the last image attributes.
     last_attributes: DecodedImageAttributes,
     /// The metadata of formats is stored in varying places.
@@ -546,10 +549,15 @@ impl<'stream> ImageReader<'stream> {
         self.fill_header_metadata_if_any();
 
         // This is technically redundant but it's also cheap.
-        self.limits.check_layout_dimensions(&layout)?;
+        self.limits.borrow().check_layout_dimensions(&layout)?;
         // Check that we do not allocate a bigger buffer than we are allowed to
-        // FIXME: should this rather go in `DynamicImage::from_decoder` somehow?
-        self.limits.reserve(layout.total_bytes())?;
+        if let Some(max) = self.limits.borrow().max_alloc {
+            if layout.total_bytes() > max {
+                return Err(ImageError::Limits(LimitError::from_kind(
+                    LimitErrorKind::InsufficientMemory,
+                )));
+            }
+        }
 
         // Retrieve the raw image data as indicated by the layout.
         self.last_attributes = image.decode_raw(self.inner.as_mut(), layout)?;
@@ -600,7 +608,7 @@ impl<'stream> ImageReader<'stream> {
             )));
         }
 
-        self.limits.check_layout_dimensions(&layout)?;
+        self.limits.borrow().check_layout_dimensions(&layout)?;
 
         self.last_attributes = self.inner.read_image(buffer)?;
 
@@ -626,7 +634,7 @@ impl<'stream> ImageReader<'stream> {
         self.fill_header_metadata_if_any();
 
         // This is technically redundant but it's also cheap.
-        self.limits.check_layout_dimensions(&layout)?;
+        self.limits.borrow().check_layout_dimensions(&layout)?;
         let bytes = layout.total_bytes();
 
         if bytes < 512 {
@@ -637,9 +645,9 @@ impl<'stream> ImageReader<'stream> {
             // FIXME: should this rather go in `DynamicImage::from_decoder` somehow?
             // Or should we make an extension method on `ImageDecoder`?
             let mut placeholder = DynamicImage::default();
-            self.limits.reserve(bytes)?;
+            self.limits.borrow_mut().reserve(bytes)?;
             placeholder.decode_raw(self.inner.as_mut(), layout)?;
-            self.limits.free(bytes);
+            self.limits.borrow_mut().free(bytes);
         }
 
         Ok(())
@@ -791,7 +799,7 @@ impl<'stream> ImageReader<'stream> {
         ImageReader {
             inner: boxed,
             settings: ImageReaderSettings::default(),
-            limits: Limits::default(),
+            limits: Rc::new(RefCell::new(Limits::default())),
             last_attributes: Default::default(),
             metadata_buffers: MetadataBuffers::default(),
         }
@@ -805,7 +813,7 @@ impl<'stream> ImageReader<'stream> {
         }
 
         self.inner.set_limits(limits.clone())?;
-        self.limits = limits;
+        self.limits = Rc::new(RefCell::new(limits));
         Ok(())
     }
 
@@ -834,18 +842,28 @@ impl<'stream> ImageReader<'stream> {
             }
 
             let mut frame = DynamicImage::default();
-            let frame_decoded = match self.decode_to_dynimage(&mut frame) {
-                Ok(frame) => frame,
-                Err(ref err) if is_end_reached(err) => return None,
-                Err(err) => return Some(Err(err)),
+
+            let (x, y, delay) = {
+                let frame_decoded = match self.decode_to_dynimage(&mut frame) {
+                    Ok(f) => f,
+                    Err(ref err) if is_end_reached(err) => return None,
+                    Err(err) => return Some(Err(err)),
+                };
+                let x = frame_decoded.attributes().x;
+                let y = frame_decoded.attributes().y;
+                let delay = frame_decoded.attributes().delay.unwrap_or(Delay::ZERO);
+                (x, y, delay)
             };
 
-            let x = frame_decoded.attributes().x;
-            let y = frame_decoded.attributes().y;
-            let delay = frame_decoded.attributes().delay.unwrap_or(Delay::ZERO);
             let frame = frame.into_rgba8();
 
-            let frame = Frame::from_parts(frame, x, y, delay);
+            let amount = frame.as_raw().len() as u64;
+            if let Err(e) = self.limits.borrow_mut().reserve(amount) {
+                return Some(Err(e));
+            }
+            let guard = LimitGuard::new(self.limits.clone(), amount);
+
+            let frame = Frame::from_parts_guarded(frame, x, y, delay, guard);
             Some(Ok(frame))
         });
 

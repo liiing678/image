@@ -1,4 +1,6 @@
 use crate::{error, ColorType, ImageError, ImageResult};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// Set of supported strict limits for a decoder.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
@@ -52,6 +54,27 @@ impl Default for Limits {
             max_image_height: None,
             max_alloc: Some(512 * 1024 * 1024),
         }
+    }
+}
+
+/// A guard that frees reserved allocation from a shared `Limits` when dropped.
+///
+/// This is used to track retained decoded frames: when the frame is dropped,
+/// the corresponding allocation is returned to the budget.
+pub(crate) struct LimitGuard {
+    limits: Rc<RefCell<Limits>>,
+    amount: u64,
+}
+
+impl LimitGuard {
+    pub(crate) fn new(limits: Rc<RefCell<Limits>>, amount: u64) -> Self {
+        LimitGuard { limits, amount }
+    }
+}
+
+impl Drop for LimitGuard {
+    fn drop(&mut self) {
+        self.limits.borrow_mut().free(self.amount);
     }
 }
 

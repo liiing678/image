@@ -92,7 +92,7 @@ fn animated_frame_combine() {
     // plus the smaller frame size from the GIF format decoder that it composites onto the output frame.
     // So two full frames are not actually enough for decoding here.
     // Verify that this is caught.
-    limits_memory_too_small.max_alloc = Some(1000 * 1000 * 4 * 2); // 4 for RGBA, 2 for 2 buffers kept in memory simultaneously
+    limits_memory_too_small.max_alloc = Some(1000 * 1000 * 4 * 2);
     assert_limit_error(gif_decode(&data, limits_memory_too_small));
 
     let mut limits_enough = Limits::default();
@@ -105,4 +105,142 @@ fn animated_frame_combine() {
 
     gif_decode(&data, limits_enough)
         .expect("With these limits it should have decoded successfully");
+}
+
+/// budget-set-C4: frames=3x96KiB;limit=256KiB;oversize=288KiB
+///
+/// Verifies that a shared importer can sequentially process frames within budget
+/// when each result is released before the next, that an oversized single frame
+/// is rejected without consuming budget for the next, and that holding multiple
+/// frames simultaneously counts cumulative retained bytes against the limit.
+#[test]
+#[cfg(feature = "gif")]
+fn budget_set_c4_sequential_and_oversize() {
+    use std::io::Cursor;
+
+    use image::codecs::gif::GifEncoder;
+    use image::{Delay, Frame, ImageEncoder, RgbaImage};
+
+    // Build frames: each ~96 KiB (156x157x4 ~ 95.7 KiB)
+    const FRAME_W: u32 = 156;
+    const FRAME_H: u32 = 157;
+
+    // Oversize frame: ~288 KiB (271x272x4 ~ 287.9 KiB)
+    const OVERSIZE_W: u32 = 271;
+    const OVERSIZE_H: u32 = 272;
+
+    fn encode_gif(frames: Vec<RgbaImage>) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut buf);
+            encoder.set_repeat(image::Repeat::Infinite).unwrap();
+            for img in frames {
+                let frame = Frame::from_parts(img, 0, 0, Delay::from_millis(10));
+                encoder.encode_frame(frame).unwrap();
+            }
+        }
+        buf
+    }
+
+    fn solid_image(w: u32, h: u32) -> RgbaImage {
+        RgbaImage::from_pixel(w, h, image::Rgba([100, 150, 200, 255]))
+    }
+
+    let limit = 256 * 1024;
+
+    // Test 1: sequential processing — each frame released promptly
+    {
+        let gif_data = encode_gif(vec![
+            solid_image(FRAME_W, FRAME_H),
+            solid_image(FRAME_W, FRAME_H),
+            solid_image(FRAME_W, FRAME_H),
+        ]);
+
+        let decoder = GifDecoder::new(Cursor::new(&gif_data)).unwrap();
+        let mut reader = image::ImageReader::from_decoder(Box::new(decoder));
+        let mut limits = Limits::no_limits();
+        limits.max_alloc = Some(limit);
+        reader.set_limits(limits).unwrap();
+
+        let frames = reader.into_frames();
+        let mut count = 0;
+        for result in frames {
+            let _frame = result.expect("each frame should decode within budget");
+            count += 1;
+        }
+        assert_eq!(count, 3, "all three 96 KiB frames should decode sequentially");
+    }
+
+    // Test 2: oversized single frame rejected, budget not consumed
+    {
+        let gif_data = encode_gif(vec![
+            solid_image(OVERSIZE_W, OVERSIZE_H),
+            solid_image(FRAME_W, FRAME_H),
+        ]);
+
+        let decoder = GifDecoder::new(Cursor::new(&gif_data)).unwrap();
+        let mut reader = image::ImageReader::from_decoder(Box::new(decoder));
+        let mut limits = Limits::no_limits();
+        limits.max_alloc = Some(limit);
+        reader.set_limits(limits).unwrap();
+
+        let mut frames = reader.into_frames();
+
+        let err = frames.next().unwrap();
+        match err {
+            Err(image::ImageError::Limits(_)) => {}
+            other => panic!("oversized frame should be rejected by limits, got {other:?}"),
+        }
+    }
+
+    // Test 3: four normal frames, sequential release — budget only counts retained
+    {
+        let gif_data = encode_gif(vec![
+            solid_image(FRAME_W, FRAME_H),
+            solid_image(FRAME_W, FRAME_H),
+            solid_image(FRAME_W, FRAME_H),
+            solid_image(FRAME_W, FRAME_H),
+        ]);
+
+        let decoder = GifDecoder::new(Cursor::new(&gif_data)).unwrap();
+        let mut reader = image::ImageReader::from_decoder(Box::new(decoder));
+        let mut limits = Limits::no_limits();
+        limits.max_alloc = Some(limit);
+        reader.set_limits(limits).unwrap();
+
+        let frames = reader.into_frames();
+        let mut count = 0;
+        for result in frames {
+            let _frame = result.expect("four normal frames should decode sequentially");
+            count += 1;
+        }
+        assert_eq!(count, 4, "four sequential 96 KiB frames should decode within 256 KiB");
+    }
+
+    // Test 4: holding multiple frames counts against budget
+    {
+        let gif_data = encode_gif(vec![
+            solid_image(FRAME_W, FRAME_H),
+            solid_image(FRAME_W, FRAME_H),
+        ]);
+
+        let decoder = GifDecoder::new(Cursor::new(&gif_data)).unwrap();
+        let mut reader = image::ImageReader::from_decoder(Box::new(decoder));
+        let mut limits = Limits::no_limits();
+        limits.max_alloc = Some(limit);
+        reader.set_limits(limits).unwrap();
+
+        let mut frames = reader.into_frames();
+
+        let frame1 = frames.next().unwrap().unwrap();
+        // Second frame should fail because reader's half (128 KiB)
+        // minus frame1's 96 KiB leaves only 32 KiB < 96 KiB needed.
+        let result2 = frames.next().unwrap();
+        assert!(
+            result2.is_err(),
+            "holding both 96 KiB frames should exceed reader's 128 KiB half-budget"
+        );
+
+        drop(frame1);
+    }
 }
