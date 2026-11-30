@@ -53,6 +53,7 @@ use crate::error::{
     UnsupportedError, UnsupportedErrorKind,
 };
 use crate::math::Rect;
+use crate::metadata::Cicp;
 use crate::traits::Pixel;
 use crate::{GenericImage, GenericImageView, ImageBuffer};
 
@@ -1672,6 +1673,10 @@ where
             phantom: PhantomData,
         })
     }
+
+    fn color_space(&self) -> Cicp {
+        Cicp::SRGB
+    }
 }
 
 impl<Buffer, P: Pixel> GenericImageView for ViewMut<Buffer, P>
@@ -1715,6 +1720,10 @@ where
             },
             phantom: PhantomData,
         })
+    }
+
+    fn color_space(&self) -> Cicp {
+        Cicp::SRGB
     }
 }
 

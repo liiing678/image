@@ -1754,6 +1754,10 @@ impl GenericImageView for DynamicImage {
     fn get_pixel(&self, x: u32, y: u32) -> color::Rgba<u8> {
         dynamic_map!(*self, ref p, p.get_pixel(x, y).to_rgba().into_color())
     }
+
+    fn color_space(&self) -> Cicp {
+        Self::color_space(self)
+    }
 }
 
 impl GenericImage for DynamicImage {

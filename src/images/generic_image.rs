@@ -1,6 +1,7 @@
 use crate::error::{ImageError, ImageResult};
 use crate::flat::{ViewMutOfPixel, ViewOfPixel};
 use crate::math::Rect;
+use crate::metadata::Cicp;
 use crate::traits::Pixel;
 use crate::{ImageBuffer, SubImage};
 
@@ -146,6 +147,15 @@ pub trait GenericImageView {
     /// If implemented, a [`SubImage`] proxy of this image will provide a sample view as well.
     fn to_pixel_view(&self) -> Option<ViewOfPixel<'_, Self::Pixel>> {
         None
+    }
+
+    /// The color space of this image.
+    ///
+    /// Returns the CICP description of the primary colors and transfer characteristics
+    /// that interpret the pixel data of this image. The default implementation returns
+    /// [`Cicp::SRGB`].
+    fn color_space(&self) -> Cicp {
+        Cicp::SRGB
     }
 }
 

@@ -1,6 +1,7 @@
 use crate::{
     flat::{ViewMutOfPixel, ViewOfPixel},
     math::Rect,
+    metadata::Cicp,
     GenericImage, GenericImageView, ImageBuffer, Pixel,
 };
 
@@ -230,6 +231,10 @@ where
         descriptor.layout.height = self.ystride;
 
         descriptor.into_view().ok()
+    }
+
+    fn color_space(&self) -> Cicp {
+        self.image.color_space()
     }
 }
 

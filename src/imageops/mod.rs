@@ -1,6 +1,8 @@
 //! Image Processing Functions
 use crate::math::Rect;
 use crate::traits::{Lerp, Pixel, Primitive};
+use crate::traits::PixelWithColorType;
+use crate::metadata::cicp::CicpTransform;
 use crate::{GenericImage, GenericImageView, SubImage};
 
 /// Affine transformations
@@ -186,6 +188,7 @@ pub fn overlay<I, J>(bottom: &mut I, top: &J, x: i64, y: i64)
 where
     I: GenericImage,
     J: GenericImageView<Pixel = I::Pixel>,
+    I::Pixel: PixelWithColorType,
 {
     let bottom_dims = bottom.dimensions();
     let top_dims = top.dimensions();
@@ -194,12 +197,65 @@ where
     let (origin_bottom_x, origin_bottom_y, origin_top_x, origin_top_y, range_width, range_height) =
         overlay_bounds_ext(bottom_dims, top_dims, x, y);
 
-    for y in 0..range_height {
-        for x in 0..range_width {
-            let p = top.get_pixel(origin_top_x + x, origin_top_y + y);
-            let mut bottom_pixel = bottom.get_pixel(origin_bottom_x + x, origin_bottom_y + y);
-            bottom_pixel.blend(&p);
+    let bottom_color = bottom.color_space();
+    let top_color = top.color_space();
 
+    // When color spaces match, use the fast path with no conversion.
+    if bottom_color == top_color {
+        for y in 0..range_height {
+            for x in 0..range_width {
+                let p = top.get_pixel(origin_top_x + x, origin_top_y + y);
+                let mut bottom_pixel = bottom.get_pixel(origin_bottom_x + x, origin_bottom_y + y);
+                bottom_pixel.blend(&p);
+
+                bottom.put_pixel(origin_bottom_x + x, origin_bottom_y + y, bottom_pixel);
+            }
+        }
+        return;
+    }
+
+    // Cross-color-space compositing: convert source pixels to destination color space first.
+    let transform = match CicpTransform::new(top_color, bottom_color) {
+        Some(t) => t,
+        None => {
+            // Fallback: if the transform is not supported, blend without conversion.
+            for y in 0..range_height {
+                for x in 0..range_width {
+                    let p = top.get_pixel(origin_top_x + x, origin_top_y + y);
+                    let mut bottom_pixel = bottom.get_pixel(origin_bottom_x + x, origin_bottom_y + y);
+                    bottom_pixel.blend(&p);
+                    bottom.put_pixel(origin_bottom_x + x, origin_bottom_y + y, bottom_pixel);
+                }
+            }
+            return;
+        }
+    };
+
+    let transform_fn = transform.supported_transform_fn::<I::Pixel, I::Pixel>();
+    let channels = usize::from(I::Pixel::CHANNEL_COUNT);
+    let row_pixels = range_width as usize;
+    let row_len = row_pixels * channels;
+
+    let mut source_buf = vec![I::Pixel::Subpixel::DEFAULT_MIN_VALUE; row_len];
+    let mut converted_buf = vec![I::Pixel::Subpixel::DEFAULT_MIN_VALUE; row_len];
+
+    for y in 0..range_height {
+        // Collect source subpixels for this row
+        for (x, dst) in (0..range_width).zip(source_buf.chunks_exact_mut(channels)) {
+            let p = top.get_pixel(origin_top_x + x, origin_top_y + y);
+            dst.copy_from_slice(p.channels());
+        }
+
+        // Convert to destination color space
+        if row_len > 0 {
+            transform_fn(&source_buf[..row_len], &mut converted_buf[..row_len]);
+        }
+
+        // Blend each converted pixel
+        for (x, src_chunk) in (0..range_width).zip(converted_buf.chunks_exact(channels)) {
+            let src_pixel = I::Pixel::from_slice(src_chunk);
+            let mut bottom_pixel = bottom.get_pixel(origin_bottom_x + x, origin_bottom_y + y);
+            bottom_pixel.blend(src_pixel);
             bottom.put_pixel(origin_bottom_x + x, origin_bottom_y + y, bottom_pixel);
         }
     }
@@ -226,6 +282,7 @@ pub fn tile<I, J>(bottom: &mut I, top: &J)
 where
     I: GenericImage,
     J: GenericImageView<Pixel = I::Pixel>,
+    I::Pixel: PixelWithColorType,
 {
     let (top_width, top_height) = top.dimensions();
     if top_width == 0 || top_height == 0 {
@@ -310,6 +367,7 @@ pub fn replace<I, J>(bottom: &mut I, top: &J, x: i64, y: i64)
 where
     I: GenericImage,
     J: GenericImageView<Pixel = I::Pixel>,
+    I::Pixel: PixelWithColorType,
 {
     let bottom_dims = bottom.dimensions();
     let top_dims = top.dimensions();
@@ -318,10 +376,59 @@ where
     let (origin_bottom_x, origin_bottom_y, origin_top_x, origin_top_y, range_width, range_height) =
         overlay_bounds_ext(bottom_dims, top_dims, x, y);
 
+    let bottom_color = bottom.color_space();
+    let top_color = top.color_space();
+
+    // When color spaces match, use the fast path with no conversion.
+    if bottom_color == top_color {
+        for y in 0..range_height {
+            for x in 0..range_width {
+                let p = top.get_pixel(origin_top_x + x, origin_top_y + y);
+                bottom.put_pixel(origin_bottom_x + x, origin_bottom_y + y, p);
+            }
+        }
+        return;
+    }
+
+    // Cross-color-space: convert source pixels to destination color space.
+    let transform = match CicpTransform::new(top_color, bottom_color) {
+        Some(t) => t,
+        None => {
+            // Fallback: copy without conversion.
+            for y in 0..range_height {
+                for x in 0..range_width {
+                    let p = top.get_pixel(origin_top_x + x, origin_top_y + y);
+                    bottom.put_pixel(origin_bottom_x + x, origin_bottom_y + y, p);
+                }
+            }
+            return;
+        }
+    };
+
+    let transform_fn = transform.supported_transform_fn::<I::Pixel, I::Pixel>();
+    let channels = usize::from(I::Pixel::CHANNEL_COUNT);
+    let row_pixels = range_width as usize;
+    let row_len = row_pixels * channels;
+
+    let mut source_buf = vec![I::Pixel::Subpixel::DEFAULT_MIN_VALUE; row_len];
+    let mut converted_buf = vec![I::Pixel::Subpixel::DEFAULT_MIN_VALUE; row_len];
+
     for y in 0..range_height {
-        for x in 0..range_width {
+        // Collect source subpixels for this row
+        for (x, dst) in (0..range_width).zip(source_buf.chunks_exact_mut(channels)) {
             let p = top.get_pixel(origin_top_x + x, origin_top_y + y);
-            bottom.put_pixel(origin_bottom_x + x, origin_bottom_y + y, p);
+            dst.copy_from_slice(p.channels());
+        }
+
+        // Convert to destination color space
+        if row_len > 0 {
+            transform_fn(&source_buf[..row_len], &mut converted_buf[..row_len]);
+        }
+
+        // Write each converted pixel
+        for (x, src_chunk) in (0..range_width).zip(converted_buf.chunks_exact(channels)) {
+            let src_pixel = I::Pixel::from_slice(src_chunk);
+            bottom.put_pixel(origin_bottom_x + x, origin_bottom_y + y, *src_pixel);
         }
     }
 }
